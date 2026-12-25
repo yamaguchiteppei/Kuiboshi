@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>喰星 - KUIBOSHI</title>
+<meta name="description" content="ブラックホールになって星を喰らう、WebGL2重力レンズアクション">
+<style>
+:root{--ink:#f6e9d6;--amber:#ffb454;--dim:#b3a18c;--red:#ff6a5c;--mincho:"Hiragino Mincho ProN","Yu Mincho","Noto Serif JP",serif;--sans:"Hiragino Sans","Yu Gothic UI","Noto Sans JP",system-ui,sans-serif}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#070405;color:var(--ink);font-family:var(--sans);touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#hud{position:fixed;inset:0;pointer-events:none;padding:max(16px,env(safe-area-inset-top)) 20px;display:none;font-variant-numeric:tabular-nums}
+#hud b{display:block;font-size:30px;font-weight:600;line-height:1.1}
+#hud small{font-size:13px;color:var(--dim)}
+#left{position:absolute;left:20px}#right{position:absolute;right:20px;text-align:right}
+#combo{position:absolute;left:0;right:0;top:15%;text-align:center;font:600 34px var(--mincho);color:var(--amber);opacity:0;transition:opacity .25s}
+.panel{position:fixed;inset:0;display:none;flex-direction:column;justify-content:center;align-items:flex-start;gap:20px;padding:24px max(24px,8vw);background:linear-gradient(90deg,#070405e8 0,#07040599 45%,#07040500 85%);overflow:auto}
+.panel.on{display:flex}
+h1{font:600 clamp(84px,17vw,190px)/.95 var(--mincho);letter-spacing:-.04em}
+h2{font:600 clamp(38px,7vw,72px)/1.15 var(--mincho)}
+p,li{font-size:16px;line-height:1.8;max-width:34em}
+ul{list-style:none;padding:0}li span{color:var(--amber);display:inline-block;min-width:11em}
+button{font:600 18px var(--sans);color:#1b0e04;background:var(--amber);border:0;border-radius:4px;padding:15px 34px;cursor:pointer;touch-action:manipulation}
+button:hover{background:#ffd08f}button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+#cards{display:flex;flex-wrap:wrap;gap:12px}
+#cards button{background:#1d1210ee;color:var(--ink);border:1px solid #6b4a30;text-align:left;width:230px;padding:18px;line-height:1.5}
+#cards button:hover{background:#3a2216;border-color:var(--amber)}
+#cards small{display:block;font-weight:400;font-size:14px;color:var(--dim);margin-top:6px}
+#surge{position:fixed;right:22px;bottom:max(26px,env(safe-area-inset-bottom));width:96px;height:96px;padding:0;border-radius:50%;display:none;background:#ffb45433;color:var(--ink);border:2px solid var(--amber);touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas><canvas id="ov"></canvas>
+<div id="hud"><div id="left"><b id="score">0</b><small id="best"></small></div><div id="right"><b id="stage"></b><small id="info"></small></div><div id="combo"></div></div>
+<button id="surge">重力<br>解放</button>
+<div class="panel on" id="title">
+<h1>喰星</h1>
+<p>あなたはブラックホール。星を喰らって育ち、<br>同じ宙域の敵ブラックホールをすべて呑み込め。</p>
+<ul><li><span>マウス / 指 / WASD</span>移動</li><li><span>長押し / Space</span>重力解放（引力3倍・質量を消費）</li><li><span>赤い棘の星</span>反物質。触れると縮む。敵にも効く</li><li><span>P / M</span>一時停止 / 消音</li></ul>
+<button id="start">はじめる</button></div>
+<div class="panel" id="up"><h2 id="upT"></h2><p>力をひとつ選んで次の宙域へ。</p><div id="cards"></div></div>
+<div class="panel" id="over"><h2 id="overT"></h2><p id="overP"></p><button id="retry">もう一度</button></div>
+<div class="panel" id="pause"><h2>一時停止</h2><button id="resume">再開</button></div>
+<script>
+"use strict";
+const $=i=>document.getElementById(i),cv=$('gl'),ov=$('ov'),cx=ov.getContext('2d');
+const gl=cv.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
+if(!gl){$('title').innerHTML='<h2>WebGL2が必要です</h2><p>最新のChrome、Edge、Safari、Firefoxで開いてください。</p>';throw Error('WebGL2 unavailable')}
+const HDR=!!gl.getExtension('EXT_color_buffer_float');gl.getExtension('OES_texture_float_linear');
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches,touch=matchMedia('(pointer: coarse)').matches;
+const R=2300,MAXH=8,NP=touch?25000:70000,rnd=(a=1,b=0)=>b+Math.random()*(a-b),clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
+
+/* ---------- shaders ---------- */
+const H='#version 300 es\nprecision highp float;\n';
+const NOISE=`float h21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float ns(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+1.),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*ns(p);p=mat2(1.6,1.2,-1.2,1.6)*p;a*=.5;}return s;}
+`;
+const FSV=H+`out vec2 uv;void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0,1);}`;
+function prog(v,f,tf){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(o));gl.attachShader(p,o)}
+if(tf)gl.transformFeedbackVaryings(p,tf,gl.INTERLEAVED_ATTRIBS);gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));
+const u={};for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i<n;i++){const k=gl.getActiveUniform(p,i).name;u[k.replace('[0]','')]=gl.getUniformLocation(p,k)}return{p,u}}
+
+const pBg=prog(FSV,H+NOISE+`in vec2 uv;out vec4 o;uniform vec3 cam;uniform float asp,t;
+void main(){vec2 s=(uv*2.-1.)*vec2(asp,1.);vec2 w=vec2(s.x,-s.y)*cam.z+cam.xy;
+vec2 q=w*.0006+3.;float a=fbm(q+fbm(q*1.7+t*.01)*1.3);float b=fbm(q*2.1-a+9.);
+vec3 c=vec3(.012,.007,.012)+vec3(.30,.09,.035)*pow(a,3.2)*1.5+vec3(.03,.10,.13)*pow(b,3.)*1.5;
+for(int i=0;i<3;i++){float k=float(i);vec2 g=(s*vec2(1,-1)*(9.+k*7.)+cam.xy*(.004+.003*k))+k*37.;vec2 id=floor(g),f=fract(g)-.5;float r=h21(id);
+vec2 j=(vec2(h21(id+7.),h21(id+13.))-.5)*.7;float d=length(f-j);c+=mix(vec3(1.,.75,.5),vec3(.7,.88,1.),h21(id+3.))*step(.62,r)*exp(-d*d*1500.)*(.6+2.2*r*r)*(.8+.2*sin(t*2.+r*90.));}
+float e=length(w)-${R}.;c+=vec3(1.,.42,.12)*(.9*exp(-abs(e)/7.)+.12*exp(-abs(e)/90.));if(e>0.)c*=.35;
+o=vec4(c,1);}`);
+
+const HOLES=`uniform vec4 holes[${MAXH}];uniform int nh;`;
+const pSim=prog(H+NOISE+HOLES+`layout(location=0)in vec4 a;out vec4 s;uniform vec3 cam;uniform vec2 box;uniform float dt,t;
+void main(){vec2 p=a.xy,v=a.zw;vec2 q=p*.0016;float n=ns(q+t*.03);
+v+=vec2(cos(n*12.),sin(n*12.))*40.*dt;bool dead=false;
+for(int i=0;i<nh;i++){vec2 d=holes[i].xy-p;float l=length(d)+.01,r=holes[i].z;if(l<r*.95)dead=true;
+float f=holes[i].w*52000.*r/(l*l+r*r*2.);f*=smoothstep(r*16.,r*4.,l);v+=(d/l*f+vec2(-d.y,d.x)/l*f*.75)*dt;}
+v*=exp(-dt*.9);p+=v*dt;
+if(dead){float k=float(gl_VertexID);p=cam.xy+(vec2(h21(vec2(k*.013,t)),h21(vec2(t,k*.017)))*2.-1.)*box;v=vec2(0);}
+p=cam.xy+mod(p-cam.xy+box,box*2.)-box;s=vec4(p,v);gl_Position=vec4(0);}`,H+`out vec4 o;void main(){o=vec4(0);}`,['s']);
+const pPt=prog(H+`layout(location=0)in vec4 a;uniform vec3 cam;uniform float asp,px;out vec3 c;
+void main(){vec2 s=(a.xy-cam.xy)/cam.z;gl_Position=vec4(s.x/asp,-s.y,0,1);float v=length(a.zw);float k=smoothstep(10.,420.,v);
+gl_PointSize=px*(1.+k*1.3);c=mix(vec3(.16,.10,.09),mix(vec3(1.,.4,.12),vec3(.75,.88,1.),smoothstep(.5,1.,k)),k)*(.45+k*1.1);}`,H+`in vec3 c;out vec4 o;void main(){vec2 d=gl_PointCoord-.5;o=vec4(c*smoothstep(.5,.1,length(d)),0);}`);
+
+const pBody=prog(H+`layout(location=0)in vec4 a;layout(location=1)in vec4 b;uniform vec3 cam;uniform float asp;out vec2 q;out vec4 i;flat out vec2 st;
+void main(){vec2 c=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;q=c*2.;float s=length(b.yz);vec2 n=s>.001?b.yz/s:vec2(1,0),m=vec2(-n.y,n.x);
+vec2 k=n*dot(q,n)*(1.+s)+m*dot(q,m)/(1.+s*.6);vec2 w=(a.xy+k*a.z-cam.xy)/cam.z;gl_Position=vec4(w.x/asp,-w.y,0,1);i=vec4(a.zw,b.x,b.w);st=b.yz;}`,
+H+NOISE+`in vec2 q;in vec4 i;flat in vec2 st;out vec4 o;uniform float t;uniform float lod;
+void main(){float ty=i.y,sd=i.z,l=length(q);vec3 c;float al;
+if(ty>3.5){float an=atan(q.y,q.x);float sp=.62+.36*pow(abs(sin(an*4.+t*1.5+sd)),5.)+.05*sin(t*9.+sd);al=smoothstep(sp+.05,sp-.05,l);
+c=mix(vec3(.10,.0,.02),vec3(3.2,.25,.28),smoothstep(.2,sp,l));float g=exp(-max(l-sp,0.)*3.)*(1.-smoothstep(1.3,2.,l));o=vec4(c*al+vec3(1.1,.06,.12)*g*.7*(1.-al),al);return;}
+float aa=fwidth(l)*1.5;al=smoothstep(1.,1.-aa,l);float z=sqrt(max(0.,1.-l*l));vec3 n=vec3(q,z);float ro=t*.12+sd;
+vec2 m=vec2(asin(clamp(n.x/max(.05,sqrt(1.-n.y*n.y*.99)),-1.,1.))+ro,n.y*1.4)+sd*7.;
+if(ty>2.5){float f=fbm(m*3.+t*.2);vec3 hc=mix(vec3(1.,.42,.12),vec3(.62,.8,1.),fract(sd*3.7));c=hc*(1.1+2.*f)*(.55+.7*z);float g=exp(-max(l-1.,0.)*3.5)*(1.-smoothstep(1.2,2.,l));o=vec4(c*al+hc*g*.75*(1.-al),al);return;}
+if(ty<.5){float f=fbm(m*3.5);c=mix(vec3(.16,.12,.10),vec3(.62,.48,.38),f);c*=.7+.6*smoothstep(.35,.6,fbm(m*8.));}
+else if(ty<1.5){float f=fbm(m*2.);c=mix(vec3(.04,.18,.30),vec3(.12,.42,.46),f);c=mix(c,vec3(.72,.62,.42),smoothstep(.52,.6,f));c=mix(c,vec3(.95),smoothstep(.55,.75,fbm(m*3.+t*.06)));}
+else{float f=fbm(vec2(m.x*1.2,n.y*5.+sd));c=mix(vec3(.55,.25,.13),vec3(.98,.80,.56),.5+.5*sin(n.y*13.+f*5.+sd));}
+float li=max(0.,dot(n,normalize(vec3(-.55,-.6,.6))));c*=.08+1.25*li;c+=vec3(.35,.55,.8)*pow(1.-z,3.)*(.15+li)*.8;
+c=mix(c,vec3(3.,1.,.25),i.w*smoothstep(.48,.56,ns(m*6.)));o=vec4(c*al,al);}`);
+
+/* 重力レンズ(薄レンズ近似) + 降着円盤 + 衝撃波 */
+const pLens=prog(FSV,H+NOISE+HOLES+`in vec2 uv;out vec4 o;uniform sampler2D tx;uniform float asp,t;uniform vec4 shock;uniform float dang[${MAXH}];
+void main(){vec2 p=(uv*2.-1.)*vec2(asp,1.),q=p;
+if(shock.w>0.){vec2 d=p-shock.xy;float l=length(d)+1e-4,w=l-shock.z;q-=d/l*sin(clamp(w*22.,-3.14,3.14))*.075*shock.w*exp(-w*w*60.);}
+for(int i=0;i<nh;i++){vec2 d=p-holes[i].xy;float l2=dot(d,d),r=holes[i].z;q-=d*(r*r*(2.4+holes[i].w*.7))/(l2+r*r*.05);}
+vec3 c=vec3(texture(tx,(q*1.003/vec2(asp,1.)+1.)*.5).r,texture(tx,(q/vec2(asp,1.)+1.)*.5).g,texture(tx,(q*.997/vec2(asp,1.)+1.)*.5).b);float mk=1.;
+for(int i=0;i<nh;i++){vec2 d=(p-holes[i].xy)/holes[i].z;float l=length(d);if(l>7.)continue;
+float g=dang[i],e=holes[i].w;vec3 hot=g<.5?vec3(1.,.55,.2):g<1.5?vec3(.25,.85,1.):vec3(1.,.13,.2);
+float sh=smoothstep(1.02,.97,l);c*=1.-sh;mk*=1.-sh;
+c+=mix(hot,vec3(1),.6)*exp(-pow((l-1.07)/.045,2.))*2.;
+float dop=1.+.65*d.x/max(l,.3);
+float a=atan(d.y,d.x);c+=hot*dop*smoothstep(1.05,1.18,l)*exp(-(l-1.1)*3.6)*(.65+.8*ns(vec2(a*3.-t*3.,l*9.)))*1.1;
+vec2 k=vec2(d.x+d.y*.25,(d.y-d.x*.18)*4.2);float rr=length(k);
+if(rr>1.25&&rr<4.4){float an=atan(k.y,k.x)+t*5./pow(rr,1.5);float tb=.35+1.1*fbm(vec2(cos(an),sin(an))*2.6+rr*3.5);
+float I=smoothstep(1.25,1.6,rr)*pow(max(0.,1.-(rr-1.25)/3.15),1.8)*tb*dop*(1.5+e*.5);float front=k.y<0.?1.:1.-sh;
+c=c*(1.-min(.75,I*.5)*front)+mix(hot,vec3(1.,.95,.85),clamp(1.3-rr*.45,0.,.8))*I*2.*front;}}
+o=vec4(c,mk);}`);
+const pBlur=prog(FSV,H+`in vec2 uv;out vec4 o;uniform sampler2D tx;uniform vec2 d;uniform float th;void main(){vec3 c=vec3(0);float w=0.;
+for(int i=-6;i<=6;i++){float g=exp(-float(i*i)/14.);vec3 s=texture(tx,uv+d*float(i)).rgb;c+=max(min(s,8.)-th,0.)*g;w+=g;}o=vec4(c/w,1);}`);
+const pFin=prog(FSV,H+NOISE+`in vec2 uv;out vec4 o;uniform sampler2D tx,b1,b2;uniform float t,hurt;void main(){
+vec4 s=texture(tx,uv);vec3 c=s.rgb+(texture(b1,uv).rgb*.65+texture(b2,uv).rgb*.75)*mix(.12,1.,s.a);vec2 v=uv-.5;c*=1.-dot(v,v)*.9;c+=vec3(.6,.02,.03)*hurt*dot(v,v)*3.;
+c=(c*(2.51*c+.03))/(c*(2.43*c+.59)+.14);c=pow(clamp(c,0.,1.),vec3(.4545*1.12));c+=(h21(uv*900.+fract(t))-.5)*.025;o=vec4(c,1);}`);
+
+/* ---------- buffers ---------- */
+const pb=[0,1].map(()=>{const b=gl.createBuffer(),v=gl.createVertexArray();gl.bindVertexArray(v);gl.bindBuffer(gl.ARRAY_BUFFER,b);const d=new Float32Array(NP*4);for(let i=0;i<NP;i++){d[i*4]=rnd(2000,-2000);d[i*4+1]=rnd(2000,-2000)}
+gl.bufferData(gl.ARRAY_BUFFER,d,gl.DYNAMIC_COPY);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);return{b,v}});
+const tf=gl.createTransformFeedback(),MAXB=400,inst=new Float32Array(MAXB*8),ib=gl.createBuffer(),iv=gl.createVertexArray(),ev=gl.createVertexArray();
+gl.bindVertexArray(iv);gl.bindBuffer(gl.ARRAY_BUFFER,ib);gl.bufferData(gl.ARRAY_BUFFER,inst.byteLength,gl.DYNAMIC_DRAW);
+for(let i=0;i<2;i++){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,4,gl.FLOAT,false,32,i*16);gl.vertexAttribDivisor(i,1)}
+gl.bindVertexArray(null);gl.bindBuffer(gl.ARRAY_BUFFER,null);
+let W,Ht,asp,dpr,scale=1,fb={};
+function target(w,h){w=Math.max(1,w|0);h=Math.max(1,h|0);const x=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,x);gl.texImage2D(gl.TEXTURE_2D,0,HDR?gl.RGBA16F:gl.RGBA8,w,h,0,gl.RGBA,HDR?gl.HALF_FLOAT:gl.UNSIGNED_BYTE,null);
+for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.MIRRORED_REPEAT],[gl.TEXTURE_WRAP_T,gl.MIRRORED_REPEAT]])gl.texParameteri(gl.TEXTURE_2D,k,v);
+const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,x,0);return{x,f,w,h}}
+function resize(){W=innerWidth;Ht=innerHeight;asp=W/Ht;dpr=Math.min(devicePixelRatio||1,1.5)*scale;cv.width=W*dpr;cv.height=Ht*dpr;const o=Math.min(devicePixelRatio||1,2);ov.width=W*o;ov.height=Ht*o;cx.setTransform(o,0,0,o,0,0);
+for(const k in fb){gl.deleteTexture(fb[k].x);gl.deleteFramebuffer(fb[k].f)}const w=cv.width,h=cv.height;fb={s:target(w,h),l:target(w,h),a:target(w/4,h/4),b:target(w/4,h/4),c:target(w/16,h/16),d:target(w/16,h/16)}}
+addEventListener('resize',resize);resize();
+
+/* ---------- audio ---------- */
+let ac,mg,mute=false,beat=0,nextB=0;
+function audio(){if(ac){ac.resume();return}try{ac=new AudioContext();mg=ac.createGain();mg.gain.value=.5;const c=ac.createDynamicsCompressor();mg.connect(c).connect(ac.destination);nextB=ac.currentTime+.1}catch(e){}}
+function tone(f,d,v,type='sine',f2=f,at=0){if(!ac||mute)return;const t=at||ac.currentTime,o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(Math.max(20,f2),t+d);g.gain.setValueAtTime(.0001,t);g.gain.linearRampToValueAtTime(v,t+.012);g.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(g).connect(mg);o.start(t);o.stop(t+d+.05)}
+const SC=[0,3,5,7,10],nt=(n,b=110)=>b*2**((SC[((n%5)+5)%5]+12*Math.floor(n/5))/12);
+function music(){if(!ac||mute||mode!=='play')return;if(nextB<ac.currentTime)nextB=ac.currentTime+.05;while(nextB<ac.currentTime+.15){const c=[0,0,3,2][(beat>>4)&3];if(beat%8===0)tone(nt(c,55),1.6,.2,'triangle',nt(c,55),nextB);if([0,3,6,10,13].includes(beat%16))tone(nt(c+[0,2,4,3,5][beat%5],220),.35,.045,'triangle',nt(c+[0,2,4,3,5][beat%5],220),nextB);if(threat&&beat%4===0)tone(65,.16,.3,'sine',35,nextB);beat++;nextB+=.17}}
+
+/* ---------- game ---------- */
+let mode='title',P,holes=[],bodies=[],stage=1,score=0,chain=0,chainT=0,cam={x:0,y:0,z:600},shake=0,hurt=0,slow=0,time=0,threat=false,shock=null,pops=[],perk,won=0,best=0;
+try{best=+localStorage.kuiboshi||0}catch(e){}
+const inp={x:0,y:0,on:false,hold:false,k:{}};
+const rad=m=>2.6*Math.sqrt(m);
+const mk=(x,y,m,o={})=>({x,y,vx:0,vy:0,m,r:rad(m),surge:0,inv:0,ai:0,...o});
+function body(edge,far){const a=rnd(6.283),d=edge?rnd(R*.98,R*.8):Math.sqrt(Math.random())*R*.96,k=Math.random();let r=6+Math.pow(Math.random(),3)*64,ty=r<14?0:r<27?(k<.6?1:0):r<44?2:3;if(r<12&&k<.18)ty=3;if(k>.925-Math.min(stage,6)*.008){ty=4;r=rnd(20,13)}
+const x=Math.cos(a)*d,y=Math.sin(a)*d,s=rnd(34,12);if(far&&P&&Math.hypot(x-P.x,y-P.y)<260&&(ty===4||r>20))return body(edge,far);return{x,y,vx:-Math.sin(a)*s,vy:Math.cos(a)*s,r,ty,sd:rnd(10),st:0,sx:0,sy:0}}
+function begin(){perk={spd:1,pull:1,cost:1,arm:1,start:1,tide:1};stage=1;score=0;newStage()}
+function newStage(){P=mk(0,0,100*perk.start,{me:true});holes=[P];bodies=[];chain=0;shock=null;pops=[];won=0;slow=0;
+const n=Math.min(1+stage,6),o=rnd(6.283);for(let i=0;i<n;i++){const a=o+i/n*6.283,d=rnd(1750,1350);holes.push(mk(Math.cos(a)*d,Math.sin(a)*d,(115+i*55)*(1+stage*.13)))}
+for(let i=0;i<190;i++)bodies.push(body(false,true));cam.x=cam.y=0;show();mode='play';$('hud').style.display='block';$('surge').style.display=touch?'block':'none';pop(0,-70,`第${stage}宙域`,'#ffb454',30)}
+function show(id){for(const p of document.querySelectorAll('.panel'))p.classList.toggle('on',p.id===id)}
+function pop(x,y,s,c='#f6e9d6',z=16){pops.push({x,y,s,c,z,t:0})}
+function boom(x,y,p){shock={x,y,t:0,p}}
+function die(why){if(mode!=='play')return;mode='over';const nb=score>best;if(nb){best=score;try{localStorage.kuiboshi=best}catch(e){}}boom(P.x,P.y,1.4);tone(200,1.6,.5,'sawtooth',25);holes=holes.filter(h=>h!==P);inp.hold=false;$('surge').style.display='none';
+$('overT').textContent=why;$('overP').textContent=`第${stage}宙域 / ${score.toLocaleString()}点`+(nb?'　自己ベスト更新':`（ベスト ${best.toLocaleString()}点）`);setTimeout(()=>mode==='over'&&show('over'),900)}
+const PERKS=[['spd','疾走','移動速度 +15%',p=>p.spd*=1.15],['pull','大引力','引力の範囲と強さ +25%',p=>p.pull*=1.25],['cost','省質量','重力解放の消費 -40%',p=>p.cost*=.6],['arm','反物質殻','反物質で失う質量 -35%',p=>p.arm*=.65],['start','原始質量','開始時の質量 +40%',p=>p.start*=1.4],['tide','潮汐破壊','大きな星を砕く速さ 2倍',p=>p.tide*=2]];
+function clear(){mode='up';$('upT').textContent=`第${stage}宙域、制圧`;$('surge').style.display='none';inp.hold=false;const c=$('cards');c.innerHTML='';[...PERKS].sort(()=>Math.random()-.5).slice(0,3).forEach((k,i)=>{const b=document.createElement('button');b.innerHTML=`${i+1}. ${k[1]}<small>${k[2]}</small>`;b.onclick=()=>{if(mode!=='up')return;k[3](perk);stage++;newStage()};c.append(b)});show('up')}
+
+function think(h,dt){h.ai-=dt;if(h.ai<=0){h.ai=rnd(.45,.2);let tx=0,ty=0,bs=-1;
+for(const b of bodies){if(b.ty===4||b.r>h.r*.85)continue;const d=Math.hypot(b.x-h.x,b.y-h.y)+60,s=b.r*b.r/d;if(s>bs){bs=s;tx=b.x-h.x;ty=b.y-h.y}}
+for(const o of holes){if(o===h)continue;const dx=o.x-h.x,dy=o.y-h.y,d=Math.hypot(dx,dy);if(o.r>h.r*1.1&&d<o.r*5+260){tx=-dx-h.x*.25;ty=-dy-h.y*.25;break}if(h.r>o.r*1.14&&d<420+stage*70){tx=dx;ty=dy}}
+let l=Math.hypot(tx,ty)||1;tx/=l;ty/=l;for(const b of bodies)if(b.ty===4){const dx=h.x-b.x,dy=h.y-b.y,d=Math.hypot(dx,dy);if(d<h.r+110){tx+=dx/d*.8;ty+=dy/d*.8}}h.ax=tx;h.ay=ty}return[h.ax||0,h.ay||0]}
+
+function step(dt){time+=dt;const play=mode==='play';threat=false;
+for(const h of holes){let ax=0,ay=0;if(h.me){const k=inp.k;ax=(k.d||k.arrowright?1:0)-(k.a||k.arrowleft?1:0);ay=(k.s||k.arrowdown?1:0)-(k.w||k.arrowup?1:0);
+if(!ax&&!ay&&inp.on){ax=(inp.x-W/2)/(Ht*.2);ay=(inp.y-Ht/2)/(Ht*.2)}const s=(inp.hold||k[' '])&&h.m>55&&play;h.surge+=((s?1:0)-h.surge)*Math.min(1,dt*7);if(s)h.m-=h.m*.05*perk.cost*dt}else[ax,ay]=think(h,dt);
+const l=Math.hypot(ax,ay);if(l>1){ax/=l;ay/=l}const sp=(h.me?285*perk.spd:205+Math.min(stage,8)*7)*(1+h.r*.0035);h.vx+=(ax*sp-h.vx)*Math.min(1,dt*4);h.vy+=(ay*sp-h.vy)*Math.min(1,dt*4);h.x+=h.vx*dt;h.y+=h.vy*dt;
+const d=Math.hypot(h.x,h.y),mx=R-h.r;if(d>mx){h.x*=mx/d;h.y*=mx/d}h.inv-=dt;h.r+=(rad(h.m)-h.r)*Math.min(1,dt*8)}
+for(let i=bodies.length-1;i>=0;i--){const b=bodies[i];let gone=false;b.sx*=.85;b.sy*=.85;b.st=Math.max(0,b.st-dt*.25);
+for(const h of holes){const dx=h.x-b.x,dy=h.y-b.y,d=Math.hypot(dx,dy)+.01,pw=(h.me?perk.pull:1)*(1+h.surge*2),rg=(h.r*6+70)*Math.sqrt(pw);if(d>rg)continue;
+const f=(1-d/rg)**2*1500*pw*(b.ty===4?.4:1)*Math.min(1,h.r/b.r);b.vx+=(dx-dy*.4)/d*f*dt;b.vy+=(dy+dx*.4)/d*f*dt;
+const s=clamp((h.r*3.2-d)/(h.r*2.2),0,1)*1.6*(b.r<h.r?1:.25);if(s>Math.hypot(b.sx,b.sy)){b.sx=dx/d*s;b.sy=dy/d*s}
+if(b.ty===4){if(d<h.r+b.r*.5&&h.inv<=0){h.m*=h.me?1-.28*perk.arm:.72;h.inv=1;gone=true;const near=Math.hypot(b.x-P.x,b.y-P.y)<cam.z*2;if(near)boom(b.x,b.y,.7);if(h.me){shake=1;hurt=1;chain=0;pop(b.x,b.y,'反物質！','#ff6a5c',22);tone(320,.5,.4,'sawtooth',40);if(h.m<40)die('蒸発した')}else if(near){pop(b.x,b.y,'敵に命中 +300','#7fe3ff',20);if(play)score+=300}break}continue}
+if(b.r<h.r*.85){if(d<h.r*1.02){gone=true;const g=b.r*b.r*.037;h.m+=h.me?g:g*(.34+stage*.04);if(h.me&&play){chain++;chainT=2.2;const mu=Math.min(8,1+(chain/6|0)),v=Math.round(b.r*2)*mu;score+=v;if(b.r>18)pop(b.x,b.y,'+'+v,mu>2?'#ffb454':'#f6e9d6',14+Math.min(b.r*.2,12));tone(nt(chain%20,196),.22,.13,'sine',nt(chain%20,196)*1.02);if(b.r>30)tone(110,.4,.25,'sine',40)}break}}
+else if(d<h.r*1.5+b.r){b.st+=dt*((h.me?1.05*perk.tide:.7)*(1+h.surge)+.25);if(b.st>1){gone=true;const n=6;for(let j=0;j<n;j++){const a=j/n*6.283+rnd(1);bodies.push({x:b.x+Math.cos(a)*b.r*.7,y:b.y+Math.sin(a)*b.r*.7,vx:Math.cos(a)*130+h.vx*.5,vy:Math.sin(a)*130+h.vy*.5,r:Math.min(b.r*.42,h.r*.7),ty:b.ty,sd:rnd(10),st:0,sx:0,sy:0})}if(h.me){pop(b.x,b.y,'潮汐破壊','#ffb454',19);tone(90,.6,.4,'square',28);shake=Math.max(shake,.5)}break}}}
+const dr=Math.exp(-dt*.55);b.vx*=dr;b.vy*=dr;const bd=Math.hypot(b.x,b.y);if(bd>R-b.r){b.vx-=b.x/bd*200*dt;b.vy-=b.y/bd*200*dt}else if(b.vx*b.vx+b.vy*b.vy<200){b.vx-=b.y/bd*12*dt;b.vy+=b.x/bd*12*dt}b.x+=b.vx*dt;b.y+=b.vy*dt;if(gone)bodies.splice(i,1)}
+while(bodies.length<175)bodies.push(body(true,true));
+for(let i=holes.length-1;i>=0;i--){const a=holes[i];for(const b of holes){if(a===b)continue;const d=Math.hypot(a.x-b.x,a.y-b.y);if(a===P&&b.r>a.r*1.1&&d<b.r*5+200)threat=true;
+if(b.r>a.r*1.1&&d<b.r+a.r*.35){if(a===P){if(play)die('呑み込まれた');break}holes.splice(i,1);b.m+=a.m*(b.me?.6:.35);if(Math.hypot(a.x-P.x,a.y-P.y)<cam.z*3)boom(a.x,a.y,1.3);if(b.me&&play){const v=1000*stage;score+=v;pop(a.x,a.y,`捕食 +${v}`,'#ffb454',32);slow=.9;shake=1;tone(160,1.4,.5,'sawtooth',28);[0,2,4,7].forEach((n,j)=>tone(nt(n,220),.7,.15,'triangle',nt(n,220),ac?ac.currentTime+.1*j:0))}break}}}
+if(play&&holes.length===1&&holes[0]===P){won+=dt;if(won>1.1)clear()}
+if(chain&&(chainT-=dt)<0)chain=0;
+if(shock&&(shock.t+=dt)>1.3)shock=null;for(const p of pops)p.t+=dt;pops=pops.filter(p=>p.t<1.3)}
+
+/* ---------- render ---------- */
+let flip=0;const fs=()=>gl.drawArrays(gl.TRIANGLES,0,3);
+function use(p,t){gl.useProgram(p.p);if(t){gl.bindFramebuffer(gl.FRAMEBUFFER,t.f);gl.viewport(0,0,t.w,t.h)}return p.u}
+const tex=(x,i=0)=>{gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,x.x)};
+function draw(dt){let sx=0,sy=0;if(!calm){sx=(Math.random()-.5)*shake*cam.z*.03;sy=(Math.random()-.5)*shake*cam.z*.03}const c=[cam.x+sx,cam.y+sy,cam.z];
+const hs=holes.slice(0,MAXH),wh=new Float32Array(MAXH*4),sh=new Float32Array(MAXH*4),dg=new Float32Array(MAXH);hs.forEach((h,i)=>{wh.set([h.x,h.y,h.r,1+h.surge*2],i*4);sh.set([(h.x-c[0])/c[2],-(h.y-c[1])/c[2],h.r/c[2],h.surge],i*4);dg[i]=h.me?0:P&&P.r>h.r*1.1?1:2});
+if(mode==='title'){dg[0]=0}
+let u=use(pSim);gl.uniform4fv(u.holes,wh);gl.uniform1i(u.nh,hs.length);gl.uniform3fv(u.cam,c);gl.uniform2f(u.box,cam.z*asp*1.25,cam.z*1.25);gl.uniform1f(u.dt,dt);gl.uniform1f(u.t,time%1000);
+gl.bindVertexArray(pb[flip].v);gl.enable(gl.RASTERIZER_DISCARD);gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK,tf);gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,pb[1-flip].b);gl.beginTransformFeedback(gl.POINTS);gl.drawArrays(gl.POINTS,0,NP);gl.endTransformFeedback();gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,null);gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK,null);gl.disable(gl.RASTERIZER_DISCARD);flip=1-flip;
+gl.disable(gl.BLEND);gl.bindVertexArray(ev);u=use(pBg,fb.s);gl.uniform3fv(u.cam,c);gl.uniform1f(u.asp,asp);gl.uniform1f(u.t,time);fs();
+gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);u=use(pPt);gl.uniform3fv(u.cam,c);gl.uniform1f(u.asp,asp);gl.uniform1f(u.px,Math.max(1.6,dpr*1.7));gl.bindVertexArray(pb[flip].v);gl.drawArrays(gl.POINTS,0,NP);
+let n=0;for(const b of bodies){if(n>=MAXB)break;if(Math.abs(b.x-c[0])>cam.z*asp+b.r*4||Math.abs(b.y-c[1])>cam.z+b.r*4)continue;inst.set([b.x,b.y,b.r,b.ty,b.sd,b.sx,b.sy,b.st],n++*8)}
+gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);u=use(pBody);gl.uniform3fv(u.cam,c);gl.uniform1f(u.asp,asp);gl.uniform1f(u.t,time);gl.bindVertexArray(iv);gl.bindBuffer(gl.ARRAY_BUFFER,ib);gl.bufferSubData(gl.ARRAY_BUFFER,0,inst,0,n*8);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,n);gl.bindBuffer(gl.ARRAY_BUFFER,null);
+gl.disable(gl.BLEND);gl.bindVertexArray(ev);u=use(pLens,fb.l);tex(fb.s);gl.uniform1i(u.tx,0);gl.uniform4fv(u.holes,sh);gl.uniform1i(u.nh,hs.length);gl.uniform1fv(u.dang,dg);gl.uniform1f(u.asp,asp);gl.uniform1f(u.t,time);
+if(shock)gl.uniform4f(u.shock,(shock.x-c[0])/c[2],-(shock.y-c[1])/c[2],shock.t*1.9,shock.p*(1-shock.t/1.3)*(calm?.3:1));else gl.uniform4f(u.shock,0,0,0,0);fs();
+for(const[s,a,b,th]of[[fb.l,fb.a,fb.b,.75],[fb.b,fb.c,fb.d,0]]){u=use(pBlur,a);tex(s);gl.uniform1i(u.tx,0);gl.uniform1f(u.th,th);gl.uniform2f(u.d,1/a.w,0);fs();u=use(pBlur,b);tex(a);gl.uniform1f(u.th,0);gl.uniform2f(u.d,0,1/b.h);fs()}
+gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,cv.width,cv.height);u=use(pFin);tex(fb.l);tex(fb.b,1);tex(fb.d,2);gl.uniform1i(u.tx,0);gl.uniform1i(u.b1,1);gl.uniform1i(u.b2,2);gl.uniform1f(u.t,time);gl.uniform1f(u.hurt,hurt);fs()}
+
+function overlay(){cx.clearRect(0,0,W,Ht);if(mode==='title'||mode==='up')return;const S=Ht/2/cam.z,X=x=>(x-cam.x)*S+W/2,Y=y=>(y-cam.y)*S+Ht/2;cx.textAlign='center';
+for(const h of holes){if(h.me)continue;const x=X(h.x),y=Y(h.y),e=P.r>h.r*1.1,eq=!e&&h.r<=P.r*1.1,col=e?'#7fe3ff':'#ff6a5c',tx=e?'捕食できる':eq?'互角':'危険';cx.fillStyle=col;cx.font='600 14px sans-serif';
+if(x>0&&x<W&&y>0&&y<Ht)cx.fillText(tx,x,y-h.r*S*1.9-10);else{const a=Math.atan2(y-Ht/2,x-W/2),k=Math.min((W/2-38)/Math.abs(Math.cos(a)),(Ht/2-38)/Math.abs(Math.sin(a))),px=W/2+Math.cos(a)*k,py=Ht/2+Math.sin(a)*k;cx.save();cx.translate(px,py);cx.rotate(a);cx.beginPath();cx.moveTo(14,0);cx.lineTo(-7,-9);cx.lineTo(-7,9);cx.fill();cx.restore();cx.font='600 12px sans-serif';cx.fillText(tx,clamp(px,42,W-42),py+(py>Ht/2?-16:26))}}
+for(const p of pops){cx.globalAlpha=Math.min(1,(1.3-p.t)*2);cx.fillStyle=p.c;cx.font=`600 ${p.z}px "Hiragino Mincho ProN","Yu Mincho",serif`;cx.fillText(p.s,X(p.x),Y(p.y)-p.t*45)}cx.globalAlpha=1;
+$('score').textContent=score.toLocaleString();$('best').textContent=`ベスト ${Math.max(best,score).toLocaleString()}`;$('stage').textContent=`第${stage}宙域`;$('info').textContent=`質量 ${Math.round(P.m)}　敵 残り${holes.filter(h=>!h.me).length}`;
+const mu=Math.min(8,1+(chain/6|0));$('combo').style.opacity=chain>5?1:0;if(chain>5)$('combo').textContent=`${chain}連鎖 ×${mu}`}
+
+let last=performance.now(),acc=0,avg=16,fc=0;
+function frame(now){requestAnimationFrame(frame);let dt=Math.min(.1,(now-last)/1000);last=now;if(document.hidden)return;avg+=(dt*1000-avg)*.04;
+if(++fc>150&&avg>24&&scale>.5){scale=Math.max(.5,scale*.8);fc=0;resize()}
+if(mode==='pause'){draw(0);overlay();return}
+if(slow>0)slow-=dt;const sd=dt*(slow>0?.3:1);
+if(mode==='title'){time+=dt;holes[0].x=0;const z=430;cam.x=-(asp>1?z*asp*.42:0);cam.y=asp>1?0:z*.35;cam.z=z;for(const b of bodies){const a=b.sp*dt,c=Math.cos(a),s=Math.sin(a);[b.x,b.y]=[b.x*c-b.y*s,b.x*s+b.y*c]}}
+else{acc+=sd;let k=0;while(acc>=1/60&&k++<6){step(1/60);acc-=1/60}if(k>6)acc=0;
+const z=(330+P.r*5.5)*(asp<1?1/Math.sqrt(asp):1)*(1+P.surge*.1),q=1-Math.exp(-dt*5);cam.x+=(P.x-cam.x)*q;cam.y+=(P.y-cam.y)*q;cam.z+=(z-cam.z)*(1-Math.exp(-dt*2))}
+shake=Math.max(0,shake-dt*2);hurt=Math.max(0,hurt-dt*1.5);music();draw(sd);overlay()}
+
+/* ---------- input ---------- */
+ov.style.cursor='crosshair';
+ov.addEventListener('pointermove',e=>{inp.x=e.clientX;inp.y=e.clientY;inp.on=true});
+ov.addEventListener('pointerdown',e=>{inp.x=e.clientX;inp.y=e.clientY;inp.on=true;if(e.pointerType==='mouse')inp.hold=true;try{ov.setPointerCapture(e.pointerId)}catch(_){}});
+for(const t of['pointerup','pointercancel'])addEventListener(t,e=>{if(e.pointerType==='mouse'||e.target===$('surge'))inp.hold=false;if(e.pointerType!=='mouse'&&e.target===ov)inp.on=false});
+$('surge').addEventListener('pointerdown',e=>{e.preventDefault();inp.hold=true;try{$('surge').setPointerCapture(e.pointerId)}catch(_){}});
+addEventListener('contextmenu',e=>e.preventDefault());
+function pause(v){if(v&&mode==='play'){mode='pause';show('pause')}else if(!v&&mode==='pause'){mode='play';show()}}
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();if(mode==='play'&&(k===' '||k.startsWith('arrow')))e.preventDefault();inp.k[k]=true;if(e.repeat)return;if(k==='p'||k==='escape')pause(mode==='play');if(k==='m'){mute=!mute}if(mode==='up'&&'123'.includes(k))$('cards').children[k-1]?.click()});
+addEventListener('keyup',e=>{inp.k[e.key.toLowerCase()]=false});
+addEventListener('blur',()=>{inp.k={};inp.hold=false;pause(true)});document.addEventListener('visibilitychange',()=>document.hidden&&pause(true));
+$('start').onclick=$('retry').onclick=e=>{audio();e.target.blur();begin()};$('resume').onclick=()=>{audio();pause(false)};
+cv.addEventListener('webglcontextlost',()=>location.reload());
+
+P=mk(0,0,900,{me:true});holes=[P];for(let i=0;i<34;i++){const a=rnd(6.283),d=rnd(640,210);bodies.push({x:Math.cos(a)*d,y:Math.sin(a)*d*.8,r:rnd(20,4),ty:i%4,sd:rnd(10),st:0,sx:0,sy:0,sp:26/d*rnd(1.3,.7)})}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
